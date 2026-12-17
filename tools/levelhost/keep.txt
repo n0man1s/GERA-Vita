@@ -1,0 +1,147 @@
+# Statics kept across a level switch on purpose (tools/levelhost: "file:symbol reason"; file:* for a whole source).
+# What the original keeps: SCoreGameSettings (the game state, the carry-over, the level-start stats, the
+# profiles, the settings), the game object's next level, and the process's start-up state.
+main.c:g_level the current level (the switch sets the next)
+main.c:g_session the sessions counter
+main.c:g_sw the switch request being served
+main.c:g_carry the carry-over (SCoreGameSettings state +0x220 / +0x18)
+main.c:g_carry_out the carry-over's bit 26 (taken into g_carry_in at the switch)
+main.c:g_carry_in the carry-over's bit 26 for the next play's begin (0xb0aa0(1))
+main.c:g_st_start the level-start stats (SCoreGameSettings +0x5dd0)
+main.c:g_ck the game state (the checkpoint's record: SCoreGameSettings' part, cleared at each level's start by eagl_ckpt_clear)
+main.c:g_prof the player profile (SCoreGameSettings' profiles)
+main.c:g_prof_path the profile's file
+main.c:g_diff_applied the difficulty profile_apply last saw (the profile's, kept with it)
+main.c:g_dbg the debug menu's switches (kept across levels on purpose)
+main.c:g_ld the next level's loading screen is up during the teardown (0x1a0760 / 0x1a1860 come before 0xb5de0)
+main.c:g_ld_up the next level's loading screen is up
+main.c:g_lr_r the log ring's counters (logging builds)
+main.c:g_lr_w the log ring's counters (logging builds)
+main.c:g_lvpath path scratch (made from g_level on each use)
+ldscreen.c:* the next level's loading screen is up during the teardown
+eagl_char.c:g_prof_diff the profile's difficulty: set again by profile_apply at each session's start (the original: 0x19320 at the level's load)
+eagl_tex.c:* per-texture tables: entries of live textures only (tex_delete clears them); upload counters
+eagl_decal.c:g_ver the decals' version counter (monotonic: consumers compare it)
+eagl_apt.c:g_ss the UI's screen transform (recomputed each draw)
+eagl_apt.c:g_sox the UI's screen transform (recomputed each draw)
+eagl_apt.c:g_soy the UI's screen transform (recomputed each draw)
+eagl_ui.c:G the UI's game side (set again by ui_level each level)
+eagl_ui.c:U the UI manager (the start-up's object, 0x46da24; its level side cleared by eagl_ui_level_free)
+eagl_stats.c:g_cont the UI's variable registry (Player0Stats, cumulativeStats: the next level's 0xbca30 clears them)
+eagl_stats.c:g_ncont the UI's variable registry
+# GERA's renderer state made at its first use and kept (programs, the white textures, the streaming draw buffers)
+eagl_char.c:g_prog the skin programs (chars_gl_once: made once)
+eagl_char.c:g_white the characters' white texture (chars_gl_once)
+eagl_char.c:WT_ the weapon types' CRCs (from names)
+eagl_thrown.c:WT_GRENADE the weapon types' CRCs (from names)
+eagl_thrown.c:WT_DETONATOR the weapon types' CRCs (from names)
+eagl_hud.c:g_crct the CRC table
+eagl_hud.c:g_clscrc the HUD classes' CRCs (from names)
+eagl_hud.c:K_DEC the keys' CRCs (from names)
+eagl_hud.c:K_INC the keys' CRCs (from names)
+eagl_hud.c:K_GT the keys' CRCs (from names)
+eagl_hud.c:K_LT the keys' CRCs (from names)
+eagl_hud.c:K_EQ the keys' CRCs (from names)
+eagl_hud.c:K_NE the keys' CRCs (from names)
+eagl_hud.c:K_BEHAVIOUR the keys' CRCs (from names)
+eagl_hud.c:ID_TUT_BOX the objects' CRCs (from names)
+eagl_hud.c:ID_ENEMY_AIM the objects' CRCs (from names)
+eagl_hud.c:ID_PLAYER_AIM the objects' CRCs (from names)
+eagl_anim.c:g_tag the tags' CRCs (from names)
+eagl_anim.c:g_crt_seed the CRT rand() state (the original's: srand(rdtsc) once in 0x11ac0, never reseeded per level; the one state)
+eagl_script.c:g_rng the game's random generator 0x222670 (its state 0x471b40 is never seeded or reset: runs on across levels)
+eagl_graph.c:g_tag the tags' CRCs (from names)
+eagl_gear.c:K the keys' CRCs (from names)
+eagl_part.c:SIN_TAB the sine table (made at the first use)
+eagl_part.c:g_tab the sine table is made
+eagl_profile.c:T. the profile's CRC-32 table (a function's; made at the first profile read or write)
+eagl_profile.c:ready. the CRC table is made
+eagl_proxy.c:hkp_stats the proxies' counters (diagnostics)
+eagl_proxy.c:start. the cast's scratch (cleared each call)
+eagl_proxy.c:cast. the cast's scratch (cleared each call)
+eagl_lua.c:l. the chunk loader's scratch (each load sets it)
+player.c:player_material_sound the material sound hook (set by every level's load to the same function)
+main.c:g_pvbo the particles' streaming buffers (made at the first draw)
+main.c:g_pcbo the particles' streaming buffers
+main.c:g_pibo the particles' index buffer
+main.c:g_prv the particles' vertex ring (made at the first draw, kept like the streaming buffers)
+main.c:g_prc the particles' vertex ring
+main.c:g_prv_p the particles' vertex ring's memory
+main.c:g_prc_p the particles' vertex ring's memory
+main.c:g_pr_state the particles' vertex ring made
+main.c:g_pr the particles' vertex ring's ranges (kept by presents, across levels)
+main.c:g_pr_stat (profiler) the vertex ring's counters
+framepace.c:fp_presents the presents counter (the particles' vertex ring)
+main.c:g_dvbo the decals' streaming buffers (made at the first draw)
+main.c:g_dcbo the decals' streaming buffers
+main.c:g_eyep the eye overlay's program (made at the first draw)
+main.c:g_eye_col the eye overlay's program
+main.c:g_eye_vbo the eye overlay's buffer
+main.c:g_bb_tex the back buffer's texture (made at the first use)
+main.c:g_bb_w the back buffer's width
+main.c:g_wrapstate per-texture wrap modes: entries of live textures only (slot_textures_release clears them)
+main.c:g_shq the shadows' quads (made at the first use)
+main.c:g_depth_reload the depth reload's state (made at the first use)
+main.c:g_depth_stage the depth reload's stage
+main.c:g_wd_where the watchdog's step name (logging builds)
+main.c:g_wd_frame the watchdog's frame (logging builds)
+main.c:g_mf_n the mesh build counters (diagnostics)
+main.c:g_glow_runs the glow counters (diagnostics)
+main.c:g_glf_frames the glow counters (diagnostics)
+main.c:g_hz_frames the haze counters (diagnostics)
+main.c:acc. log scratch
+main.c:nlog. log scratch
+main.c:last. log scratch
+main.c:rows. the memory overlay's rows
+main.c:n. scratch
+main.c:hh. the HUD's host (set again by every hud_level)
+main.c:it. the translucent compartments' sort scratch
+main.c:cap. scratch capacities
+main.c:gd. the guns' draw scratch (filled each frame)
+main.c:v. the HUD quads' scratch
+main.c:c. the HUD quads' scratch
+main.c:vb. scratch
+main.c:pos. scratch
+main.c:uv. scratch
+main.c:cfg. game.cfg (read once at the start-up)
+main.c:tried. game.cfg read
+eagl_char.c:sk. the skin upload's scratch
+eagl_char.c:skcap. the skin upload's scratch
+eagl_char.c:logged. log-once flags
+eagl_char.c:once_. log-once flags
+eagl_char.c:n. log counters
+eagl_char.c:cnt. log counters
+@make_prog the skin programs (made once)
+@chars_gl_once the characters' white texture (made once)
+@part_flush the particles' streaming buffers (made once)
+@backbuffer_tex the back buffer's texture (made once)
+@skin_upload the skin upload's scratch (grown once)
+@hud_quads_draw the HUD quads' scratch (grown once)
+@cpt_trans_draw the translucent compartments' scratch (grown once)
+@var_get the UI's variable registry (Player0Stats, cumulativeStats)
+@decals_draw the decals' streaming buffers (made once)
+@eye_overlay_draw the eye overlay's program and buffer (made once)
+eagl_char.c:WT_PISTOL the weapon types' CRCs (from names)
+eagl_char.c:WT_SMG the weapon types' CRCs (from names)
+eagl_char.c:WT_RIFLEAUTO the weapon types' CRCs (from names)
+eagl_char.c:WT_RIFLEBOLT the weapon types' CRCs (from names)
+eagl_char.c:WT_DETONATOR the weapon types' CRCs (from names)
+eagl_char.c:WT_GRENADE the weapon types' CRCs (from names)
+eagl_char.c:WT_DEATHTRAP the weapon types' CRCs (from names)
+eagl_proxy.c:hkp_bumped_by_player the proxies' hooks (set by every level's eagl_chars_init to the same functions)
+eagl_proxy.c:hkp_box_touch the proxies' hooks (set by every level's eagl_chars_init)
+eagl_proxy.c:hkp_body_contact the proxies' hooks (set by every level's eagl_chars_init: the KillOnImpactComponents' contacts)
+eagl_hk.c:sh. the body visit's scratch (filled each call)
+eagl_hk.c:bd. the body visit's scratch (filled each call)
+eagl_hk.c:own. the child pool compaction's scratch (filled each call)
+eagl_hud.c:g_ef_in EYEFRAME's IN keys: the executable's .data (0x46f540), which the power tweaks overwrite and nothing puts back
+eagl_hud.c:g_ef_out EYEFRAME's OUT keys: the executable's .data (0x46f660), likewise
+eagl_hud.c:g_ef_eye the HudEyeFrameTweakInfo slots (0x46f780): only the count goes back to 0 with each level's HUD (0x1d9410)
+eagl_hud.c:g_ef_scope the HudSniperScopeTweakInfo slots (0x46f910): only the count goes back to 0 with each level's HUD (0x1d9410)
+eagl_char.c:opos. the vehicle / generator shot's owner position for the bullet (eagl_chars_vehicle_shot: written before every use)
+main.c:g_lt the load-stage timing marks (profile / logging builds; reset at the next load's lt_begin)
+main.c:g_nlt the load-stage timing marks' count (reset at the next load's lt_begin)
+main.c:lt_line. lt_report's LOAD line buffer (profile / logging builds)
+eagl_char.c:eagl_chars_load_mark the load-stage mark hook (set by main.c's lt_begin, profile / logging builds)
+eagl_char.c:eagl_chars_load_note the LOADCHARS line hook (set by main.c's lt_begin, profile builds)
+eagl_anim.c:eagl_anim_short_steps the frame step's flag (60 fps: the first event dispatch), set at every play frame's start

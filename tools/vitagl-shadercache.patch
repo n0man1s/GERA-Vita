@@ -1,0 +1,593 @@
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index e5b3d82..48118de 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -35,6 +35,15 @@
+ #include "utils/xxhash_utils.h"
+ #ifdef HAVE_SHADER_CACHE
+ char vgl_shader_cache_path[256];
++/* GERA (tools/vitagl-shadercache.patch): the cache is keyed by the program's pair of GLSL sources and everything the
++ * translation and the compile read, a file is only taken when it is whole (a trailer with its size and an XXH64 of its
++ * payload, written to .tmp and renamed), and the application is told about each pair (vgl_shader_cache_cb).
++ * The cache is one file, "<vgl_shader_cache_path>.bin" (the pack); vgl_shader_cache_path itself is a work folder that
++ * holds the pairs compiled since the pack was made (made when the first one is written; the application removes it once
++ * they are packed). vgl_shader_cache_seed seeds every XXH64 of the cache's files: the application sets it to its vitaGL
++ * build's id, so another build's files never check out and its pairs are compiled again. */
++void (*vgl_shader_cache_cb)(int event) = NULL;   /* 0 a pair loaded from the cache, 1 a pair about to compile, 2 compiled */
++uint64_t vgl_shader_cache_seed = 0;
+ #endif
+ #ifdef HAVE_TEX_CACHE
+ char vgl_file_cache_path[256];
+@@ -609,6 +618,333 @@ void unserialize_shader(void *in, size_t sz, shader *s, GLboolean load_bindings)
+ 	}
+ }
+ 
++#ifdef HAVE_SHADER_CACHE
++#define GERA_SC_MAGIC 0x31435347 /* "GSC1" */
++static XXH128_hash_t gera_pair_key(shader *vs, shader *fs) {
++	XXH3_state_t st;
++	XXH3_128bits_reset(&st);
++	static const char tag[] = "GERA shader pair 1";
++	XXH3_128bits_update(&st, tag, sizeof(tag));
++	uint32_t n = vs->size;
++	XXH3_128bits_update(&st, &n, sizeof(n));
++	XXH3_128bits_update(&st, vs->source, vs->size);
++	n = fs->size;
++	XXH3_128bits_update(&st, &n, sizeof(n));
++	XXH3_128bits_update(&st, fs->source, fs->size);
++	int32_t o[8] = { (int32_t)compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint, (int32_t)glsl_precision_low,
++		(int32_t)glsl_sema_mode, glsl_custom_bindings_num, (int32_t)glsl_is_first_shader };
++	XXH3_128bits_update(&st, o, sizeof(o));
++	return XXH3_128bits_digest(&st);
++}
++/* a whole cache file's payload (vglMalloc'd), or NULL */
++static void *gera_cache_read(const char *fname, size_t *sz) {
++	SceUID f = sceIoOpen(fname, SCE_O_RDONLY, 0777);
++	if (f < 0)
++		return NULL;
++	SceOff n = sceIoLseek(f, 0, SCE_SEEK_END);
++	sceIoLseek(f, 0, SCE_SEEK_SET);
++	if (n < 32 || n > 4 * 1024 * 1024) {
++		sceIoClose(f);
++		return NULL;
++	}
++	uint8_t *buf = (uint8_t *)vglMalloc((size_t)n);
++	int r = buf ? sceIoRead(f, buf, (SceSize)n) : -1;
++	sceIoClose(f);
++	if (r != (int)n) {
++		if (buf)
++			vgl_free(buf);
++		return NULL;
++	}
++	uint32_t t[4];
++	vgl_fast_memcpy(t, buf + n - 16, 16);
++	uint64_t h;
++	vgl_fast_memcpy(&h, &t[2], 8);
++	if (t[0] != GERA_SC_MAGIC || t[1] != (uint32_t)(n - 16) || XXH64(buf, (size_t)(n - 16), vgl_shader_cache_seed) != h) {
++		vgl_free(buf);
++		return NULL;
++	}
++	*sz = (size_t)(n - 16);
++	return buf;
++}
++static void gera_cache_write(const char *fname, shader *s, GLboolean save_bindings) {
++	size_t sz;
++	uint8_t *buf = (uint8_t *)serialize_shader(NULL, &sz, s, save_bindings);
++	if (!buf)
++		return;
++	uint32_t t[4] = { GERA_SC_MAGIC, (uint32_t)sz, 0, 0 };
++	uint64_t h = XXH64(buf, sz, vgl_shader_cache_seed);
++	vgl_fast_memcpy(&t[2], &h, 8);
++	char tmp[272];
++	sprintf(tmp, "%s", vgl_shader_cache_path);	/* the work folder and its v / f, made at the first pair written */
++	sceIoMkdir(tmp, 0777);
++	sprintf(tmp, "%s/v", vgl_shader_cache_path);
++	sceIoMkdir(tmp, 0777);
++	sprintf(tmp, "%s/f", vgl_shader_cache_path);
++	sceIoMkdir(tmp, 0777);
++	sprintf(tmp, "%s.tmp", fname);
++	SceUID f = sceIoOpen(tmp, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
++	int ok = f >= 0;
++	if (ok) {
++		ok = sceIoWrite(f, buf, sz) == (int)sz && sceIoWrite(f, t, 16) == 16;
++		sceIoClose(f);
++	}
++	vgl_free(buf);
++	if (ok) {
++		sceIoRemove(fname);
++		ok = sceIoRename(tmp, fname) >= 0;
++	}
++	if (!ok)
++		sceIoRemove(tmp);
++}
++/* GERA: the pack ("<vgl_shader_cache_path>.bin"): every pair in one file, read whole and checked once, at the first
++ * lookup; pairs come from memory after that (a binary search by key). Layout: a header {u32 'GSP1', u32 entries, u32
++ * data bytes, u32 the application's note}, the entries sorted by key {u64 key high, u64 key low, u32 vertex offset, u32
++ * vertex size, u32 fragment offset, u32 fragment size} (offsets into the data), the data (unserialize_shader's blobs),
++ * then a trailer {u64 XXH64 of everything before it, u32 'GSP1', u32 the file's size}. Anything that does not check out:
++ * no pack (the single files and the compiler instead). New pairs are written as single files in the work folder
++ * (gera_cache_write) and gathered into a new pack by vglShaderCachePack at a quiet moment (written to .tmp and renamed,
++ * then the files go). */
++#define GERA_PK_MAGIC 0x31505347 /* "GSP1" */
++#define GERA_PK_MAX_DATA (4u * 1024 * 1024)	/* past this, a rebuild keeps only the pairs this process used */
++typedef struct { uint64_t hi, lo; uint32_t voff, vsz, foff, fsz; } gera_pk_ent;
++static struct { uint8_t *buf; uint32_t n, note; const gera_pk_ent *e; const uint8_t *data; uint8_t *used; int tried; } gera_pk;
++static int gera_pk_cmp(uint64_t ahi, uint64_t alo, uint64_t bhi, uint64_t blo) {
++	return ahi < bhi ? -1 : ahi > bhi ? 1 : alo < blo ? -1 : alo > blo ? 1 : 0;
++}
++static int gera_pk_check(const uint8_t *b, size_t n) {	/* 1: a whole, valid pack */
++	if (n < 32)
++		return 0;
++	uint32_t h[4], t[2];
++	uint64_t x;
++	vgl_fast_memcpy(h, b, 16);
++	vgl_fast_memcpy(&x, b + n - 16, 8);
++	vgl_fast_memcpy(t, b + n - 8, 8);
++	if (h[0] != GERA_PK_MAGIC || t[0] != GERA_PK_MAGIC || t[1] != (uint32_t)n || h[1] > 4096)
++		return 0;
++	if ((uint64_t)16 + (uint64_t)h[1] * sizeof(gera_pk_ent) + h[2] + 16 != n)
++		return 0;
++	if (XXH64(b, n - 16, vgl_shader_cache_seed) != x)
++		return 0;
++	const gera_pk_ent *e = (const gera_pk_ent *)(b + 16);
++	for (uint32_t i = 0; i < h[1]; i++) {
++		if ((uint64_t)e[i].voff + e[i].vsz > h[2] || (uint64_t)e[i].foff + e[i].fsz > h[2] || !e[i].vsz || !e[i].fsz)
++			return 0;
++		if (i && gera_pk_cmp(e[i - 1].hi, e[i - 1].lo, e[i].hi, e[i].lo) >= 0)	/* (sorted, no repeats) */
++			return 0;
++	}
++	return 1;
++}
++static void gera_pk_set(uint8_t *b) {	/* b: a checked pack (vglMalloc'd, kept) */
++	uint32_t h[4];
++	vgl_fast_memcpy(h, b, 16);
++	gera_pk.buf = b;
++	gera_pk.n = h[1];
++	gera_pk.note = h[3];
++	gera_pk.e = (const gera_pk_ent *)(b + 16);
++	gera_pk.data = b + 16 + h[1] * sizeof(gera_pk_ent);
++	gera_pk.used = h[1] ? (uint8_t *)vglCalloc(h[1], 1) : NULL;
++}
++static void gera_pk_load(void) {
++	if (gera_pk.tried)
++		return;
++	gera_pk.tried = 1;
++	char fn[300];
++	sprintf(fn, "%s.bin", vgl_shader_cache_path);
++	SceUID f = sceIoOpen(fn, SCE_O_RDONLY, 0777);
++	if (f < 0)
++		return;
++	SceOff n = sceIoLseek(f, 0, SCE_SEEK_END);
++	sceIoLseek(f, 0, SCE_SEEK_SET);
++	uint8_t *b = (n >= 32 && n <= GERA_PK_MAX_DATA * 2) ? (uint8_t *)vglMalloc((size_t)n) : NULL;
++	int r = b ? sceIoRead(f, b, (SceSize)n) : -1;
++	sceIoClose(f);
++	if (b && r == (int)n && gera_pk_check(b, (size_t)n))
++		gera_pk_set(b);
++	else if (b)
++		vgl_free(b);
++}
++static int gera_pk_find(uint64_t hi, uint64_t lo, const uint8_t **v, size_t *vsz, const uint8_t **fr, size_t *fsz) {
++	gera_pk_load();
++	int a = 0, z = (int)gera_pk.n - 1;
++	while (a <= z) {
++		int m = (a + z) >> 1, c = gera_pk_cmp(gera_pk.e[m].hi, gera_pk.e[m].lo, hi, lo);
++		if (!c) {
++			*v = gera_pk.data + gera_pk.e[m].voff; *vsz = gera_pk.e[m].vsz;
++			*fr = gera_pk.data + gera_pk.e[m].foff; *fsz = gera_pk.e[m].fsz;
++			gera_pk.used[m] = 1;
++			return 1;
++		}
++		if (c < 0) a = m + 1; else z = m - 1;
++	}
++	return 0;
++}
++static int gera_hex16(const char *s, uint64_t *out) {
++	uint64_t v = 0;
++	for (int i = 0; i < 16; i++) {
++		char c = s[i];
++		int d = c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
++		if (d < 0)
++			return 0;
++		v = v << 4 | (uint64_t)d;
++	}
++	*out = v;
++	return 1;
++}
++typedef struct { uint64_t hi, lo; const uint8_t *v, *f; uint32_t vsz, fsz; void *own_v, *own_f; } gera_pk_new;
++static int gera_pk_new_cmp(const void *a, const void *b) {
++	const gera_pk_new *x = (const gera_pk_new *)a, *y = (const gera_pk_new *)b;
++	return gera_pk_cmp(x->hi, x->lo, y->hi, y->lo);
++}
++/* the application's note in the pack (0: no pack); the pack is read if it has not been yet */
++uint32_t vglShaderCacheNote(void) {
++	if (!vgl_shader_cache_path[0])
++		return 0;
++	gera_pk_load();
++	return gera_pk.buf ? gera_pk.note : 0;
++}
++/* the single files (pairs compiled since the pack was made) gathered with the pack's pairs into a new pack carrying
++ * `note`: the number of pairs added, 0 none to add (nothing written unless the note changed), -1 failed (the single
++ * files stay) */
++int vglShaderCachePack(uint32_t note) {
++	if (!vgl_shader_cache_path[0])
++		return -1;
++	gera_pk_load();
++	char dir[300], fn[320];
++	sprintf(dir, "%s/v", vgl_shader_cache_path);
++	SceUID d = sceIoDopen(dir);	/* (no work folder: no pair compiled since the pack was made) */
++	int cap = 64, nn = 0;
++	gera_pk_new *nw = (gera_pk_new *)vglMalloc(sizeof(gera_pk_new) * cap);
++	SceIoDirent de;
++	while (d >= 0 && nw && (vgl_memset(&de, 0, sizeof(de)), sceIoDread(d, &de) > 0)) {
++		uint64_t hi, lo;
++		if (strlen(de.d_name) != 36 || strcmp(de.d_name + 32, ".gxp") || !gera_hex16(de.d_name, &hi) || !gera_hex16(de.d_name + 16, &lo))
++			continue;	/* (a .tmp left by a cut-off write, or anything else: not ours to take) */
++		size_t vsz = 0, fsz = 0;
++		sprintf(fn, "%s/v/%s", vgl_shader_cache_path, de.d_name);
++		void *v = gera_cache_read(fn, &vsz);
++		sprintf(fn, "%s/f/%s", vgl_shader_cache_path, de.d_name);
++		void *f = v ? gera_cache_read(fn, &fsz) : NULL;
++		if (!v || !f) {
++			if (v)
++				vgl_free(v);
++			continue;	/* (half a pair: left as it is, the link compiles it again) */
++		}
++		if (nn == cap) {
++			gera_pk_new *t = (gera_pk_new *)vglRealloc(nw, sizeof(gera_pk_new) * cap * 2);
++			if (!t) {
++				vgl_free(v); vgl_free(f);
++				break;
++			}
++			nw = t; cap *= 2;
++		}
++		gera_pk_new *x = &nw[nn++];
++		x->hi = hi; x->lo = lo; x->v = (const uint8_t *)v; x->f = (const uint8_t *)f; x->vsz = (uint32_t)vsz; x->fsz = (uint32_t)fsz;
++		x->own_v = v; x->own_f = f;
++	}
++	if (d >= 0)
++		sceIoDclose(d);
++	if (!nw)
++		return -1;
++	int added = nn;
++	if (!added && (!gera_pk.buf || note == gera_pk.note)) {
++		vgl_free(nw);
++		return 0;
++	}
++	/* the pack's pairs not among the new ones; past GERA_PK_MAX_DATA only those this process used */
++	uint64_t total = 0;
++	for (int i = 0; i < nn; i++) total += nw[i].vsz + nw[i].fsz;
++	for (uint32_t i = 0; i < gera_pk.n; i++) total += gera_pk.e[i].vsz + gera_pk.e[i].fsz;
++	int keep_all = total <= GERA_PK_MAX_DATA;
++	for (uint32_t i = 0; i < gera_pk.n; i++) {
++		const gera_pk_ent *e = &gera_pk.e[i];
++		int dup = 0;
++		for (int j = 0; j < added && !dup; j++) dup = nw[j].hi == e->hi && nw[j].lo == e->lo;
++		if (dup || (!keep_all && !gera_pk.used[i]))
++			continue;
++		if (nn == cap) {
++			gera_pk_new *t = (gera_pk_new *)vglRealloc(nw, sizeof(gera_pk_new) * cap * 2);
++			if (!t)
++				goto fail;
++			nw = t; cap *= 2;
++		}
++		gera_pk_new *x = &nw[nn++];
++		x->hi = e->hi; x->lo = e->lo; x->v = gera_pk.data + e->voff; x->f = gera_pk.data + e->foff; x->vsz = e->vsz; x->fsz = e->fsz;
++		x->own_v = x->own_f = NULL;
++	}
++	qsort(nw, nn, sizeof(gera_pk_new), gera_pk_new_cmp);
++	{
++		uint32_t data = 0;
++		for (int i = 0; i < nn; i++) data += nw[i].vsz + nw[i].fsz;
++		size_t n = 16 + (size_t)nn * sizeof(gera_pk_ent) + data + 16;
++		uint8_t *b = (uint8_t *)vglMalloc(n);
++		if (!b)
++			goto fail;
++		uint32_t h[4] = { GERA_PK_MAGIC, (uint32_t)nn, data, note };
++		vgl_fast_memcpy(b, h, 16);
++		gera_pk_ent *e = (gera_pk_ent *)(b + 16);
++		uint8_t *dp = b + 16 + nn * sizeof(gera_pk_ent);
++		uint32_t off = 0;
++		for (int i = 0; i < nn; i++) {
++			gera_pk_ent t = { nw[i].hi, nw[i].lo, off, nw[i].vsz, off + nw[i].vsz, nw[i].fsz };
++			vgl_fast_memcpy(&e[i], &t, sizeof(t));
++			vgl_fast_memcpy(dp + off, nw[i].v, nw[i].vsz);
++			vgl_fast_memcpy(dp + off + nw[i].vsz, nw[i].f, nw[i].fsz);
++			off += nw[i].vsz + nw[i].fsz;
++		}
++		uint64_t x = XXH64(b, n - 16, vgl_shader_cache_seed);
++		uint32_t t[2] = { GERA_PK_MAGIC, (uint32_t)n };
++		vgl_fast_memcpy(b + n - 16, &x, 8);
++		vgl_fast_memcpy(b + n - 8, t, 8);
++		if (!gera_pk_check(b, n)) {	/* (what is written must read back as valid) */
++			vgl_free(b);
++			goto fail;
++		}
++		char tmp[320], pk[320];
++		sprintf(pk, "%s.bin", vgl_shader_cache_path);
++		sprintf(tmp, "%s.bin.tmp", vgl_shader_cache_path);
++		SceUID f = sceIoOpen(tmp, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
++		int ok = f >= 0;
++		if (ok) {
++			ok = sceIoWrite(f, b, n) == (int)n;
++			sceIoClose(f);
++		}
++		if (ok) {
++			sceIoRemove(pk);
++			ok = sceIoRename(tmp, pk) >= 0;
++		}
++		if (!ok) {
++			sceIoRemove(tmp);
++			vgl_free(b);
++			goto fail;
++		}
++		for (int i = 0; i < nn; i++) {	/* the packed single files go (only now: the pack is in place) */
++			if (!nw[i].own_v)
++				continue;
++			sprintf(fn, "%s/v/%016llX%016llX.gxp", vgl_shader_cache_path, (unsigned long long)nw[i].hi, (unsigned long long)nw[i].lo);
++			sceIoRemove(fn);
++			sprintf(fn, "%s/f/%016llX%016llX.gxp", vgl_shader_cache_path, (unsigned long long)nw[i].hi, (unsigned long long)nw[i].lo);
++			sceIoRemove(fn);
++		}
++		for (int i = 0; i < nn; i++) {
++			if (nw[i].own_v) vgl_free(nw[i].own_v);
++			if (nw[i].own_f) vgl_free(nw[i].own_f);
++		}
++		vgl_free(nw);
++		uint8_t *old = gera_pk.buf, *oldu = gera_pk.used;	/* (the pairs already loaded were copied out of it) */
++		gera_pk_set(b);
++		if (old) vgl_free(old);
++		if (oldu) vgl_free(oldu);
++		return added;
++	}
++fail:
++	for (int i = 0; i < nn; i++) {
++		if (nw[i].own_v) vgl_free(nw[i].own_v);
++		if (nw[i].own_f) vgl_free(nw[i].own_f);
++	}
++	vgl_free(nw);
++	return -1;
++}
++#endif
+ #ifdef HAVE_SHADER_CACHE
+ #define vgl_compile_shader(shd, sv) compile_shader(shd, sv, fname)
+ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLboolean save_bindings, const char *cache_fname) {
+@@ -617,6 +953,10 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
+ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLboolean save_bindings) {
+ #endif
+ 	// Compiling shader source
++#ifdef HAVE_SHADER_CACHE
++	if (!is_shark_online)	/* (GERA: started on demand, see init_gxm) */
++		start_shader_compiler();
++#endif
+ 	s->prog = shark_compile_shader_extended((const char *)s->source, &s->size, s->type == GL_FRAGMENT_SHADER ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint);
+ 	if (s->prog) {
+ 		vgl_free(s->source);
+@@ -657,12 +997,8 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
+ #endif
+ 	shark_clear_output();
+ #ifdef HAVE_SHADER_CACHE
+-	SceUID f = sceIoOpen(cache_fname, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
+-	size_t sz;
+-	void *buf = serialize_shader(NULL, &sz, s, save_bindings);
+-	sceIoWrite(f, buf, sz);
+-	sceIoClose(f);
+-	vgl_free(buf);
++	if (s->prog && cache_fname && cache_fname[0])
++		gera_cache_write(cache_fname, s, save_bindings);
+ #endif
+ }
+ 
+@@ -1745,23 +2081,7 @@ void glCompileShader(GLuint handle) {
+ 		return;
+ 	
+ #ifdef HAVE_SHADER_CACHE
+-	char fname[256];
+-	uint64_t hash = XXH3_64bits(s->source, s->size);
+-	uint8_t subdir_hash = hash >> 56;
+-	sprintf(fname, "%s/%s/%02X/%llX.gxp", vgl_shader_cache_path, s->type == GL_VERTEX_SHADER ? "v" : "f", subdir_hash, hash);
+-	SceUID f = sceIoOpen(fname, SCE_O_RDONLY, 0777);
+-	if (f >= 0) {
+-		vgl_free(s->source);
+-		s->source = NULL;
+-		size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+-		sceIoLseek(f, 0, SCE_SEEK_SET);
+-		void *buf = vglMalloc(sz);
+-		sceIoRead(f, buf, sz);
+-		sceIoClose(f);
+-		unserialize_shader(buf, sz, s, GL_FALSE);
+-		vgl_free(buf);
+-		return;
+-	}
++	char fname[1] = { 0 };	/* GERA: no cache for a lone shader (its translation depends on the pair it is linked in) */
+ #endif
+ 
+ 	if (s->is_glsl) {
+@@ -2123,38 +2443,42 @@ void glLinkProgram(GLuint progr) {
+ 	if (glsl_sema_mode == VGL_MODE_POSTPONED && (p->vshader->is_glsl || p->fshader->is_glsl)) {
+ 		glsl_sema_mode = VGL_MODE_SHADER_PAIR;
+ #ifdef HAVE_SHADER_CACHE
+-		char frag_fname[256], vert_fname[256];
++		/* GERA: the pair's two files, keyed by both sources and the settings (gera_pair_key); both whole, or both compiled */
++		char frag_fname[256] = "", vert_fname[256] = "";
+ 		char *fname;
+-		if (!p->vshader->prog) {
+-			uint64_t hash = XXH3_64bits(p->vshader->source, p->vshader->size);
+-			uint8_t subdir_hash = hash >> 56;
+-			sprintf(vert_fname, "%s/v/%02X/%llX.gxp", vgl_shader_cache_path, subdir_hash, hash);
+-			SceUID f = sceIoOpen(vert_fname, SCE_O_RDONLY, 0777);
+-			if (f >= 0) {
+-				size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+-				sceIoLseek(f, 0, SCE_SEEK_SET);
+-				void *buf = vglMalloc(sz);
+-				sceIoRead(f, buf, sz);
+-				sceIoClose(f);
+-				unserialize_shader(buf, sz, p->vshader, GL_TRUE);
+-				vgl_free(buf);
++		int cached = 0;
++		if (!p->vshader->prog && !p->fshader->prog && p->vshader->is_glsl && p->fshader->is_glsl && p->vshader->source && p->fshader->source) {
++			XXH128_hash_t k = gera_pair_key(p->vshader, p->fshader);
++			sprintf(vert_fname, "%s/v/%016llX%016llX.gxp", vgl_shader_cache_path, (unsigned long long)k.high64, (unsigned long long)k.low64);
++			sprintf(frag_fname, "%s/f/%016llX%016llX.gxp", vgl_shader_cache_path, (unsigned long long)k.high64, (unsigned long long)k.low64);
++			size_t vsz = 0, fsz = 0;
++			const uint8_t *pv, *pf;
++			void *vb = NULL, *fb = NULL;
++			if (gera_pk_find(k.high64, k.low64, &pv, &vsz, &pf, &fsz)) {	/* the pack first (in memory) */
++				vb = (void *)pv; fb = (void *)pf;
++			} else {	/* then a pair compiled since the pack was made */
++				vb = gera_cache_read(vert_fname, &vsz);
++				fb = vb ? gera_cache_read(frag_fname, &fsz) : NULL;
++				cached = -1;	/* (-1: these two are ours to free) */
+ 			}
+-		}
+-		if (!p->fshader->prog) {
+-			uint64_t hash = XXH3_64bits(p->fshader->source, p->fshader->size);
+-			uint8_t subdir_hash = hash >> 56;
+-			sprintf(frag_fname, "%s/f/%02X/%llX.gxp", vgl_shader_cache_path, subdir_hash, hash);
+-			SceUID f = sceIoOpen(frag_fname, SCE_O_RDONLY, 0777);
+-			if (f >= 0) {
+-				size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+-				sceIoLseek(f, 0, SCE_SEEK_SET);
+-				void *buf = vglMalloc(sz);
+-				sceIoRead(f, buf, sz);
+-				sceIoClose(f);
+-				unserialize_shader(buf, sz, p->fshader, GL_TRUE);
+-				vgl_free(buf);
++			if (vb && fb) {
++				vgl_free(p->vshader->source);
++				p->vshader->source = NULL;
++				vgl_free(p->fshader->source);
++				p->fshader->source = NULL;
++				unserialize_shader(vb, vsz, p->vshader, GL_TRUE);
++				unserialize_shader(fb, fsz, p->fshader, GL_TRUE);
+ 			}
++			if (cached == -1) {
++				if (vb)
++					vgl_free(vb);
++				if (fb)
++					vgl_free(fb);
++			}
++			cached = vb && fb;
+ 		}
++		if (vgl_shader_cache_cb)
++			vgl_shader_cache_cb(cached ? 0 : (!p->vshader->prog || !p->fshader->prog) ? 1 : 3);   /* (3: nothing to compile) */
+ #endif
+ 		if (!p->vshader->prog || !p->fshader->prog) {
+ 			if (p->vshader->is_glsl || p->fshader->is_glsl) {
+@@ -2172,6 +2496,10 @@ void glLinkProgram(GLuint progr) {
+ #endif
+ 				vgl_compile_shader(p->fshader, GL_TRUE);
+ 			}
++#ifdef HAVE_SHADER_CACHE
++			if (vgl_shader_cache_cb)
++				vgl_shader_cache_cb(2);
++#endif
+ 		}
+ 
+ 		// Setting progressive default attribute bindings
+diff --git a/source/gxm.c b/source/gxm.c
+index 7bcce62..87f68f2 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -342,12 +342,17 @@ void init_gxm(void) {
+ #endif
+ 
+ 	// Initializing runtime shader compiler
++#ifndef HAVE_SHADER_CACHE
+ 	if (start_shader_compiler()) {
+ #if defined(HAVE_SHARK_LOG) || defined(LOG_ERRORS)
+ 		shark_install_log_cb(shark_log_cb);
+ 		shark_set_warnings_level(SHARK_WARN_HIGH);
+ #endif
+ 	}
++#endif
++	/* GERA (vitagl-shadercache.patch): with the shader cache the compiler (SceShaccCg, a module loaded from the system's
++	 * storage) is started at the first shader that actually compiles (compile_shader, glCompileShader and the ffp paths
++	 * all start it on demand), so a boot whose programs all come from the cache never loads it */
+ 
+ #ifndef HAVE_SINGLE_THREADED_GC
+ 	// Initializing garbage collector
+diff --git a/source/vgl.c b/source/vgl.c
+index 014e790..6bf8359 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -170,6 +170,8 @@ void vglUseVramForUSSE(GLboolean usage) {
+ 	use_vram_for_usse = usage;
+ }
+ 
++void (*vgl_boot_mark)(const char *step) = NULL;	/* GERA: vitaGL's start-up steps, for the application's timing log */
++#define BOOT_MARK(s) do { if (vgl_boot_mark) vgl_boot_mark(s); } while (0)
+ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_pool_size, int cdram_pool_size, int phycont_pool_size, int cdlg_pool_size, SceGxmMultisampleMode msaa) {
+ 	// Check if vitaGL has been already inited
+ 	if (vgl_inited) {
+@@ -201,28 +203,10 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
+ #ifdef HAVE_SHADER_CACHE
+ 	if (!shader_cache_root[0])
+ 		sprintf(shader_cache_root, "ux0:data/shader_cache/%s", titleid);
+-	sceIoMkdir(shader_cache_root, 0777);
+-	sprintf(vgl_shader_cache_path, "%s/v%d", shader_cache_root, SHADER_CACHE_MAGIC);
+-	sceIoMkdir(vgl_shader_cache_path, 0777);
+-	sprintf(fname, "%s/v", vgl_shader_cache_path);
+-	sceIoMkdir(fname, 0777);
+-	char dirname[256];
+-	sprintf(dirname, "%s/00", fname);
+-	GLboolean skip_creation = sceIoMkdir(dirname, 0777) != 0;
+-	if (!skip_creation) {
+-		for (int i = 1; i <= 0xFF; i++) {
+-			sprintf(dirname, "%s/%02X", fname, i);
+-			sceIoMkdir(dirname, 0777);
+-		}
+-	}
+-	sprintf(fname, "%s/f", vgl_shader_cache_path);
+-	sceIoMkdir(fname, 0777);
+-	if (!skip_creation) {
+-		for (int i = 0; i <= 0xFF; i++) {
+-			sprintf(dirname, "%s/%02X", fname, i);
+-			sceIoMkdir(dirname, 0777);
+-		}
+-	}
++	/* GERA: the path as given (the pack is "<path>.bin"; the path itself, a work folder with v / f, is made when the first
++	 * compiled pair is written: no folder at all once every pair is packed). SHADER_CACHE_MAGIC's role is taken by
++	 * vgl_shader_cache_seed (the application's vitaGL build id). */
++	sprintf(vgl_shader_cache_path, "%s", shader_cache_root);
+ #endif
+ 	// Check if framebuffer size is valid
+ 	GLboolean res_fallback = GL_FALSE;
+@@ -260,24 +244,29 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
+ 
+ 	// Initializing sceGxm
+ 	init_gxm();
++	BOOT_MARK("init_gxm (without the shader compiler)");
+ 
+ 	// Initializing memory heaps for CDRAM and RAM memory (both standard and physically contiguous)
+ 	vgl_mem_init(ram_pool_size, cdram_pool_size, phycont_pool_size, cdlg_pool_size);
++	BOOT_MARK("vgl_mem_init");
+ 
+ 	// Initializing sceGxm context
+ 	init_gxm_context(&gxm_context, VGL_CONTEXT_MAIN);
++	BOOT_MARK("init_gxm_context");
+ 
+ 	// Creating render target for the display
+ 	create_display_render_target();
+ 
+ 	// Creating color surfaces for the display
+ 	init_display_color_surfaces(GL_FALSE);
++	BOOT_MARK("display color surfaces");
+ 
+ 	// Creating depth and stencil surfaces for the display
+ 	init_display_depth_stencil_surfaces();
+ 
+ 	// Starting a sceGxmShaderPatcher instance
+ 	start_shader_patcher();
++	BOOT_MARK("shader patcher");
+ 
+ 	// Setting up default blending state
+ 	change_blend_mask();
+@@ -496,6 +485,7 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
+ 		texture_units[i].texture_stack_counter = 1;
+ 	}
+ 
++	BOOT_MARK("the rest of vglInit");
+ 	vgl_inited = GL_TRUE;
+ 	return res_fallback;
+ }

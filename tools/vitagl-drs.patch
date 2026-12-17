@@ -1,0 +1,49 @@
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index 15e59ea..56c5e50 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -304,6 +304,23 @@ void glDeleteRenderbuffers(GLsizei n, const GLuint *ids) {
+ 	}
+ }
+ 
++/* GERA (vitagl-drs.patch): a framebuffer's depth / stencil surface, made now if its first scene has not made it yet
++ * (as scene_reset does), so the application can set its force-load / force-store modes before any scene uses it.
++ * 0: the display's. The surface lives inside the framebuffer object, so the pointer stays valid while it exists and
++ * its attachments are not changed. Call it from the thread driving vitaGL, with the colour and the depth attachments
++ * already made. */
++SceGxmDepthStencilSurface *vglGetFramebufferDepthStencil(GLuint id) {
++	framebuffer *fb = (framebuffer *)id;
++	if (!fb)
++		return &gxm_depth_stencil_surface;
++	if (!(fb->depthbuffer_state & DEPTHBUFFER_READY)) {
++		init_depth_stencil_buffer(fb->width, fb->height, &fb->depthbuffer, fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL);
++		fb->depthbuffer_ptr = &fb->depthbuffer;
++		fb->depthbuffer_state |= DEPTHBUFFER_READY;
++	}
++	return fb->depthbuffer_ptr;
++}
++
+ void glBindFramebuffer(GLenum target, GLuint fb) {
+ 	THREAD_SAFE()
+ 
+diff --git a/source/gxm.c b/source/gxm.c
+index caca087..2205bf8 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -571,10 +571,16 @@ void start_shader_patcher(void) {
+ #endif
+ }
+ 
++/* GERA (vitagl-drs.patch): called on the thread driving vitaGL right after each scene is submitted, with the value the
++ * GPU writes to query_fence.address once that scene's fragment work is done (GERA's GPU frame timer, drs.c) */
++void (*vgl_scene_end_cb)(uint32_t fence_value) = NULL;
++
+ static inline __attribute__((always_inline)) void scene_end(void) {
+ 	// Ends current gxm scene
+ 	query_fence.value++;
+ 	sceGxmEndScene(gxm_context, NULL, &query_fence);
++	if (vgl_scene_end_cb)
++		vgl_scene_end_cb(query_fence.value);
+ 	if (system_app_mode && vsync_interval)
+ 		sceDisplayWaitVblankStartMulti(vsync_interval);
+ }

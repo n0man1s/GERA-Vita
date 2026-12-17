@@ -1,0 +1,24 @@
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index 4464db5..9d2fd3d 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -805,6 +805,10 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 	}
+ }
+ 
++/* GERA: set by the application around a glTexImage2D of a level > 0 whose levels it writes itself with glTexSubImage2D right
++ * after: the chain is allocated and described as without it, only the downscale into it (overwritten anyway) is skipped */
++int vgl_skip_mip_downscale = 0;
++
+ void gpu_alloc_mipmaps(int level, texture *tex) {
+ 	// Getting current mipmap count in passed texture
+ 	int count = tex->mip_count - 1;
+@@ -867,7 +871,7 @@ void gpu_alloc_mipmaps(int level, texture *tex) {
+ 			curWidth--;
+ 		if (curHeight % 2)
+ 			curHeight--;
+-		for (int j = 0; j < level - 1; j++) {
++		for (int j = 0; j < level - 1 && !vgl_skip_mip_downscale; j++) {
+ 			if (curWidth <= 1 || curHeight <= 1)
+ 				break;
+ 			uint32_t curSrcStride = VGL_ALIGN(curWidth, 8);

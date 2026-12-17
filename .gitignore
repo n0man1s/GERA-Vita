@@ -1,0 +1,37 @@
+# Never commit the SDK or any game data/derived assets
+vitasdk/
+GoldenEye Rogue Agent/
+gamedata/
+extracted/
+*.xbe
+*.viv
+*.bnk
+*.rtc
+*.abk
+*.ast
+*.xsh
+# Build outputs
+build/
+*.vpk
+*.elf
+*.velf
+*.self
+eboot.bin
+param.sfo
+__pycache__/
+vita-agent-use/
+.relay/
+_xfer/
+re/
+xbe_strings.txt
+# Local Vita relay scripts: kept for development, not published
+tools/rc.sh
+tools/shadow_ab.sh
+tools/vita_launch.sh
+tools/vita_relay.py
+tools/vita_run.sh
+# File format notes: kept locally, not published
+docs/
+# The LiveArea art (made from EA artwork): local only, see port/CMakeLists.txt GERA_LIVEAREA_DIR
+port/private/
+port/sce_sys/icon0.png

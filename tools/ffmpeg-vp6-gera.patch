@@ -1,0 +1,114 @@
+diff --git a/libavcodec/vp56.c b/libavcodec/vp56.c
+index 1da47ca..5b9bc92 100644
+--- a/libavcodec/vp56.c
++++ b/libavcodec/vp56.c
+@@ -408,9 +408,15 @@ static void vp56_mc(VP56Context *s, int b, int plane, uint8_t *src,
+     }
+ }
+ 
++/* GERA: with NEON, every block goes to the full IDCT (NEON): ff_vp3dsp_idct10_* is plain C, the same result for a
++ * block whose coefficients are all in the first 10 zigzag positions (selector <= 10), and slower on the Vita */
++#include "config.h"
++#ifndef GERA_IDCT_FULL
++#define GERA_IDCT_FULL HAVE_NEON
++#endif
+ static void vp56_idct_put(VP56Context *s, uint8_t * dest, ptrdiff_t stride, int16_t *block, int selector)
+ {
+-    if (selector > 10 || selector == 1)
++    if (GERA_IDCT_FULL || selector > 10 || selector == 1)
+         s->vp3dsp.idct_put(dest, stride, block);
+     else
+         ff_vp3dsp_idct10_put(dest, stride, block);
+@@ -418,7 +424,7 @@ static void vp56_idct_put(VP56Context *s, uint8_t * dest, ptrdiff_t stride, int1
+ 
+ static void vp56_idct_add(VP56Context *s, uint8_t * dest, ptrdiff_t stride, int16_t *block, int selector)
+ {
+-    if (selector > 10)
++    if (selector > 10 || (GERA_IDCT_FULL && selector > 1))
+         s->vp3dsp.idct_add(dest, stride, block);
+     else if (selector > 1)
+         ff_vp3dsp_idct10_add(dest, stride, block);
+diff --git a/libavcodec/vp56.h b/libavcodec/vp56.h
+index 9dc0b9c..3f6b740 100644
+--- a/libavcodec/vp56.h
++++ b/libavcodec/vp56.h
+@@ -198,6 +198,11 @@ struct vp56_context {
+     VLC dccv_vlc[2];
+     VLC runv_vlc[2];
+     VLC ract_vlc[2][3][6];
++    /* GERA: the model each table was last built from (a table is a pure function of it): an unchanged model
++     * keeps its table instead of rebuilding it every frame */
++    uint8_t dccv_key[2][11];
++    uint8_t runv_key[2][11];
++    uint8_t ract_key[2][3][6][11];
+     unsigned int nb_null[2][2];       /* number of consecutive NULL DC/AC */
+ 
+     int have_undamaged_frame;
+diff --git a/libavcodec/vp6.c b/libavcodec/vp6.c
+index 97d63a5..4667b4a 100644
+--- a/libavcodec/vp6.c
++++ b/libavcodec/vp6.c
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #include "avcodec.h"
+ #include "codec_internal.h"
+@@ -265,10 +266,15 @@ static int vp6_huff_cmp(const void *va, const void *vb)
+ }
+ 
+ static int vp6_build_huff_tree(VP56Context *s, uint8_t coeff_model[],
+-                               const uint8_t *map, unsigned size, VLC *vlc)
++                               const uint8_t *map, unsigned size, VLC *vlc, uint8_t key[11])
+ {
+     Node nodes[2*VP6_MAX_HUFF_SIZE], *tmp = &nodes[size];
+-    int a, b, i;
++    int a, b, i, ret;
++
++    /* GERA: the same model as the table's last build gives the same table (the tree and the VLC depend on the
++     * model, the map and the size only; map and size are fixed per table) */
++    if (vlc->table && !memcmp(key, coeff_model, size - 1))
++        return 0;
+ 
+     /* first compute probabilities from model */
+     tmp[0].count = 256;
+@@ -281,9 +287,14 @@ static int vp6_build_huff_tree(VP56Context *s, uint8_t coeff_model[],
+ 
+     ff_vlc_free(vlc);
+     /* then build the huffman tree according to probabilities */
+-    return ff_huff_build_tree(s->avctx, vlc, size, FF_HUFFMAN_BITS,
+-                              nodes, vp6_huff_cmp,
+-                              FF_HUFFMAN_FLAG_HNODE_FIRST);
++    ret = ff_huff_build_tree(s->avctx, vlc, size, FF_HUFFMAN_BITS,
++                             nodes, vp6_huff_cmp,
++                             FF_HUFFMAN_FLAG_HNODE_FIRST);
++    if (ret)
++        ff_vlc_free(vlc);           /* GERA: (no table: the next frame builds it again) */
++    else
++        memcpy(key, coeff_model, size - 1);
++    return ret;
+ }
+ 
+ static int vp6_parse_coeff_models(VP56Context *s)
+@@ -332,16 +343,16 @@ static int vp6_parse_coeff_models(VP56Context *s)
+     if (s->use_huffman) {
+         for (pt=0; pt<2; pt++) {
+             if (vp6_build_huff_tree(s, model->coeff_dccv[pt],
+-                                    vp6_huff_coeff_map, 12, &s->dccv_vlc[pt]))
++                                    vp6_huff_coeff_map, 12, &s->dccv_vlc[pt], s->dccv_key[pt]))
+                 return -1;
+             if (vp6_build_huff_tree(s, model->coeff_runv[pt],
+-                                    vp6_huff_run_map, 9, &s->runv_vlc[pt]))
++                                    vp6_huff_run_map, 9, &s->runv_vlc[pt], s->runv_key[pt]))
+                 return -1;
+             for (ct=0; ct<3; ct++)
+                 for (cg = 0; cg < 6; cg++)
+                     if (vp6_build_huff_tree(s, model->coeff_ract[pt][ct][cg],
+                                             vp6_huff_coeff_map, 12,
+-                                            &s->ract_vlc[pt][ct][cg]))
++                                            &s->ract_vlc[pt][ct][cg], s->ract_key[pt][ct][cg]))
+                         return -1;
+         }
+         memset(s->nb_null, 0, sizeof(s->nb_null));
