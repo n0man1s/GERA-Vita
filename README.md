@@ -5,6 +5,8 @@ An unofficial port of GoldenEye: Rogue Agent to the PS Vita, built from the **Xb
 GERA is a fan project. It is not affiliated with, endorsed by or connected to Electronic Arts, Amazon, MGM, EON, Danjaq, or Sony.
 GoldenEye and James Bond are trademarks of their respective owners.
 
+<img src="screenshots/2026-12-16-150045.png" alt="Screen1" width="600">
+
 ## What this repository contains
 - **Only original code**: the Vita runtime (`port/`), tools (`tools/`).
 - **No game data, executables or disassembly.** You need your own copy of the game (see below).
